@@ -26,7 +26,7 @@ RESPONDERS = ["ocsp-a", "ocsp-b"]
 
 def digest(responder, serial, status):
     material = "{}|{}|{}".format(responder, serial, status)
-    return hashlib.sha256(material.encode("ascii")).hexdigest()[:32]
+    return hashlib.sha256(material.encode("ascii")).hexdigest()
 
 
 def document(**over):

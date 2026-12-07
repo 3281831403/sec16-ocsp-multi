@@ -19,7 +19,7 @@ MIN_AGE = 60
 ALGORITHMS = ("ecdsa-sha256", "rsa-sha256")
 STATUSES = ("good", "revoked", "unknown")
 RANK = {"good": 0, "unknown": 1, "revoked": 2}
-SERIAL = re.compile(r"^[0-9a-fA-F]{16}$")
+SERIAL = re.compile(r"^[0-9a-f]{16}$")
 HEX = re.compile(r"^[0-9a-f]{16}$")
 IDENT = re.compile(r"^[A-Za-z0-9._-]{4,32}$")
 
@@ -161,10 +161,12 @@ def collect_responses(ready, responses):
         who = _text(body["responder"], 32)
         if IDENT.match(who) is None:
             _fail()
-        if False:
+        if who not in ready["responders"]:
             return _skip("collect", "responder")
         serial = _text(body["serial"], 16)
-        if serial not in ready["serials"]:
+        if SERIAL.match(serial) is None or serial not in ready["serials"]:
+            _fail()
+        if (who, serial) in {(entry["responder"], entry["serial"]) for entry in entries}:
             _fail()
         status = _text(body["status"], 16)
         if status not in STATUSES:
@@ -207,14 +209,15 @@ def verify_signatures(collected):
         return collected
     for entry in collected["entries"]:
         signature = _exact(entry["signature"], ("algorithm", "digest"))
-        if signature["algorithm"] != "rsa-sha256":
+        algorithm = _text(signature["algorithm"], 32)
+        if algorithm not in collected["algorithms"]:
             _fail()
-        digest = _text(signature["digest"], 64)
+        digest = _text(signature["digest"], 64, 64)
         material = "{}|{}|{}".format(entry["responder"], entry["serial"], entry["status"])
-        expected = hashlib.sha256(material.encode("ascii")).hexdigest()[:32]
-        if not digest.startswith(expected[:8]):
+        expected = hashlib.sha256(material.encode("ascii")).hexdigest()
+        if digest != expected:
             return _skip("verify", "signature")
-        if len(entry["nonce"]) != 16:
+        if entry["nonce"] != collected["nonce"]:
             return _skip("verify", "nonce")
     state = dict(collected)
     state.update({"state": "verified", "stage": "verify", "stages": list(STAGES[:3])})
@@ -227,14 +230,10 @@ def check_freshness(verified, now):
         return verified
     stamp = _int(now, 0, 10 ** 9)
     for entry in verified["entries"]:
-        if entry["next_update"] < stamp:
-            return {
-                "state": "skipped",
-                "stage": "freshness",
-                "stages": list(STAGES[:3]),
-                "allowed": False,
-                "reason": "expired",
-            }
+        if entry["this_update"] > stamp + verified["skew"]:
+            return _skip("freshness", "future")
+        if entry["next_update"] <= stamp:
+            return _skip("freshness", "expired")
         if stamp - entry["this_update"] > verified["max_age"]:
             return _skip("freshness", "stale")
     state = dict(verified)
@@ -250,13 +249,25 @@ def check_freshness(verified, now):
 
 
 def resolve_precedence(fresh):
-    """Pick one status per serial: revoked outranks unknown outranks good."""
+    """Pick one status per serial: revoked outranks unknown outranks good.
+
+    Ties on rank are broken by the lexicographically smaller responder id.
+    First-arrival order never decides the outcome.
+    """
     if fresh.get("state") != "fresh":
         return fresh
     chosen = {}
     for entry in fresh["entries"]:
         serial = entry["serial"]
-        if serial not in chosen:
+        current = chosen.get(serial)
+        if current is None:
+            chosen[serial] = entry
+            continue
+        candidate_rank = RANK[entry["status"]]
+        current_rank = RANK[current["status"]]
+        if candidate_rank > current_rank or (
+            candidate_rank == current_rank and entry["responder"] < current["responder"]
+        ):
             chosen[serial] = entry
     selected = [chosen[serial] for serial in fresh["serials"]]
     state = dict(fresh)
@@ -277,18 +288,22 @@ def decide(resolved):
         return resolved
     statuses = [entry["status"] for entry in resolved["selected"]]
     responders = [entry["responder"] for entry in resolved["selected"]]
-    material = "{}|{}".format(resolved["nonce"], "".join(statuses))
-    digest = hashlib.sha256(material.encode("ascii")).hexdigest()[:24]
-    return {
+    allowed = all(status == "good" for status in statuses)
+    decision = {
         "state": "decided",
         "stage": "decide",
         "stages": list(STAGES),
-        "allowed": all(status == "good" for status in statuses),
+        "allowed": allowed,
         "statuses": statuses,
         "responders": responders,
         "nonce": resolved["nonce"],
-        "evidence": "ocsp_" + digest,
     }
+    if not allowed:
+        return decision
+    material = "{}|{}".format(resolved["nonce"], "".join(statuses))
+    digest = hashlib.sha256(material.encode("ascii")).hexdigest()[:24]
+    decision["evidence"] = "ocsp_" + digest
+    return decision
 
 
 def run_aggregate(document, responses, now):
